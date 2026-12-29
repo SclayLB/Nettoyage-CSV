@@ -1,0 +1,5 @@
+reference;marque;designation;compatibilite;prix;stock
+PLAQ-001;BOSCH;Plaquette de frein avant;Model X 2020;11,90;4
+FIL-002;MANN;Filtre à huile;Model X 2020;8,90;10
+BRA-004;TEXTAR;Disque de frein arrière;Model X 2020;45,00;8
+OLD-999;BOSCH;Ancien produit;Model X 2018;9,90;1
