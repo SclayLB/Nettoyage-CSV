@@ -3,13 +3,16 @@ import csv
 import json
 import re
 import unicodedata
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 COLONNES = ["reference", "marque", "designation", "compatibilite", "prix", "stock"]
 
 
 def normaliser_texte(valeur):
-    return re.sub(r"\s+", " ", valeur or "").strip()
+    texte = "" if valeur is None else str(valeur)
+    return re.sub(r"\s+", " ", texte).strip()
 
 
 def normaliser_cle(valeur):
@@ -48,7 +51,82 @@ def parse_stock(valeur):
     return stock, None
 
 
-def lire_fichier(chemin):
+NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+NS_REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+NS_PACK = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+
+
+def index_colonne(reference):
+    lettres = ""
+    for caractere in reference:
+        if not caractere.isalpha():
+            break
+        lettres += caractere.upper()
+    if not lettres:
+        return None
+    index = 0
+    for caractere in lettres:
+        index = index * 26 + ord(caractere) - ord("A") + 1
+    return index - 1
+
+
+def valeur_cellule(cellule, chaines_partagees):
+    type_cellule = cellule.attrib.get("t")
+    if type_cellule == "inlineStr":
+        return "".join(texte.text or "" for texte in cellule.iter(f"{NS}t"))
+    valeur = cellule.find(f"{NS}v")
+    if valeur is None or valeur.text is None:
+        return ""
+    if type_cellule == "s":
+        return chaines_partagees[int(valeur.text)]
+    return valeur.text
+
+
+def lire_xlsx(chemin):
+    try:
+        with zipfile.ZipFile(chemin) as archive:
+            classeur = ET.fromstring(archive.read("xl/workbook.xml"))
+            feuille = classeur.find(f"{NS}sheets/{NS}sheet")
+            if feuille is None:
+                raise ValueError("Le classeur XLSX ne contient aucune feuille.")
+            relation_id = feuille.attrib[f"{NS_REL}id"]
+            relations = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
+            cible = None
+            for relation in relations.findall(f"{NS_PACK}Relationship"):
+                if relation.attrib.get("Id") == relation_id:
+                    cible = relation.attrib["Target"]
+                    break
+            if cible is None:
+                raise ValueError("Feuille XLSX introuvable.")
+            chemin_feuille = cible.lstrip("/")
+            if not chemin_feuille.startswith("xl/"):
+                chemin_feuille = "xl/" + chemin_feuille
+            chaines_partagees = []
+            if "xl/sharedStrings.xml" in archive.namelist():
+                racine = ET.fromstring(archive.read("xl/sharedStrings.xml"))
+                for item in racine.findall(f"{NS}si"):
+                    chaines_partagees.append(
+                        "".join(texte.text or "" for texte in item.iter(f"{NS}t"))
+                    )
+            feuille_xml = ET.fromstring(archive.read(chemin_feuille))
+            lignes = []
+            for ligne in feuille_xml.findall(f"{NS}sheetData/{NS}row"):
+                valeurs = []
+                for cellule in ligne.findall(f"{NS}c"):
+                    index = index_colonne(cellule.attrib.get("r", ""))
+                    if index is None:
+                        index = len(valeurs)
+                    while len(valeurs) <= index:
+                        valeurs.append("")
+                    valeurs[index] = valeur_cellule(cellule, chaines_partagees)
+                if valeurs:
+                    lignes.append(valeurs)
+            return lignes
+    except (KeyError, IndexError, ET.ParseError, zipfile.BadZipFile) as erreur:
+        raise ValueError("Impossible de lire le fichier XLSX.") from erreur
+
+
+def lire_csv(chemin):
     with open(chemin, encoding="utf-8-sig", newline="") as fichier:
         echantillon = fichier.read(4096)
         fichier.seek(0)
@@ -56,21 +134,36 @@ def lire_fichier(chemin):
             dialecte = csv.Sniffer().sniff(echantillon, delimiters=",;")
         except csv.Error:
             dialecte = csv.excel
-        lecteur = csv.DictReader(fichier, dialect=dialecte)
-        if lecteur.fieldnames is None:
-            raise ValueError("Le fichier CSV est vide.")
-        entetes = {normaliser_cle(nom): nom for nom in lecteur.fieldnames}
-        manquantes = [colonne for colonne in COLONNES if normaliser_cle(colonne) not in entetes]
-        if manquantes:
-            raise ValueError("Colonnes manquantes : " + ", ".join(manquantes))
-        produits = []
-        for numero_ligne, ligne in enumerate(lecteur, start=2):
-            produit = {
-                colonne: normaliser_texte(ligne.get(entetes[normaliser_cle(colonne)], ""))
-                for colonne in COLONNES
-            }
-            produits.append((numero_ligne, produit))
-        return produits
+        lecteur = csv.reader(fichier, dialect=dialecte)
+        return [
+            ligne
+            for ligne in lecteur
+            if any(normaliser_texte(valeur) for valeur in ligne)
+        ]
+
+
+def produits_depuis_lignes(lignes):
+    if not lignes:
+        raise ValueError("Le fichier est vide.")
+    entetes = {normaliser_cle(nom): index for index, nom in enumerate(lignes[0])}
+    manquantes = [colonne for colonne in COLONNES if normaliser_cle(colonne) not in entetes]
+    if manquantes:
+        raise ValueError("Colonnes manquantes : " + ", ".join(manquantes))
+    produits = []
+    for numero_ligne, ligne in enumerate(lignes[1:], start=2):
+        produit = {}
+        for colonne in COLONNES:
+            index = entetes[normaliser_cle(colonne)]
+            valeur = ligne[index] if index < len(ligne) else ""
+            produit[colonne] = normaliser_texte(valeur)
+        produits.append((numero_ligne, produit))
+    return produits
+
+
+def lire_fichier(chemin):
+    if str(chemin).lower().endswith(".xlsx"):
+        return produits_depuis_lignes(lire_xlsx(chemin))
+    return produits_depuis_lignes(lire_csv(chemin))
 
 
 def nettoyer(produits):
@@ -195,7 +288,7 @@ def comparer(precedents, actuels):
 
 def main():
     parseur = argparse.ArgumentParser(description="Nettoie et compare un catalogue de pièces détachées.")
-    parseur.add_argument("entree", help="CSV d'entrée")
+    parseur.add_argument("entree", help="CSV ou XLSX d'entrée")
     parseur.add_argument("--sortie", default="catalogue_nettoye.csv", help="CSV nettoyé")
     parseur.add_argument("--rapport", default="rapport_catalogue.json", help="Rapport JSON")
     parseur.add_argument("--precedent", help="CSV nettoyé précédent pour la comparaison")
